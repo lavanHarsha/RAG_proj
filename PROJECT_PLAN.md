@@ -1,0 +1,245 @@
+# Multi-Document RAG with Claim Verification and Source Traceability
+
+**What the student should be able to show:** upload two versions of a policy, ask which notice period applies to a particular group, and click each claim to see the exact wording, date and group in its source. If the two rules apply at the same time to the same group and disagree, show both passages. If the documents omit the answer, say so.
+
+This English-language website serves multiple accounts from one Windows laptop. FastAPI authenticates the reader, then searches only that reader’s files. SQLite stores the text, Chroma and BM25 find passages, and a single shared worker drafts and checks answers. The same user ID and chunk ID follow a passage from upload to a citation click.
+
+## 1. Review objectives and agreed scope
+
+| Zeroth Review objective (p. 2) | Feature that meets it | Evidence of completion |
+|---|---|---|
+| 1. Ingest PDF, DOCX and TXT with source locations | Collection uploads, format-specific extraction, token-sized chunks with exact offsets | Click a result from each format and recover its PDF page, DOCX heading and paragraph, or TXT lines, with the source text highlighted. |
+| 2. Answer across documents using hybrid retrieval and exact citations | Filter by collection and selected documents, combine BM25 and dense rankings, optionally rerank, validate every cited chunk ID | A question needing two files yields two inspectable passages. Excluding a file excludes its chunks from search and citations. |
+| 3. Summarise and compare documents, flagging conflicts | Verified summaries and a side-by-side table of rule, value, effective period, covered group and source. Flag possible disagreement only after checking applicability. | Demonstrate a revision and a possible conflict. The reader can open the passages on both sides and see why the cases differ. |
+| 4. Verify each claim and evaluate retrieval, citation accuracy and conflict detection | Local natural language inference (NLI), human-labelled evidence and claim judgements, and the student's hand-labelled conflict examples | Produce a report comparing retrieval modes, claim support, citation correctness, conflict detection and latency, with examples of mistakes. |
+
+**Scope decisions confirmed by the student.** The original spec treated comparison as optional. Summaries, source-linked comparisons and conflict flags are now required in phase 7, after claim verification. Phase 8 evaluates conflict detection using the student’s examples. Structured extraction with CSV/JSON export is optional. The review describes a local-first prototype. The revised delivery target keeps the models and files on the laptop and adds accounts and remote HTTPS access through a Cloudflare Tunnel. Record this scope change for the guide, as the review requests on pp. 6–7.
+
+The two sources also use different claim labels. Use the agreed mapping consistently in the database, UI and evaluation.
+
+| Stored claim label | UI label | Meaning for this claim and its cited evidence |
+|---|---|---|
+| `SUPPORTED` | Supported | The passage supports the claim, including its conditions. |
+| `INSUFFICIENT` | Unsupported | The passage leaves part or all of the claim unestablished. |
+| `CONTRADICTED` | Conflicting | The cited evidence contradicts the claim. |
+
+**“Sources disagree”** is a separate flag on two applicable statements from different documents. Two individually supported claims can earn this flag. A contradicted generated claim alone cannot establish disagreement between documents.
+
+**Repository baseline.** The project has a plan, rules, specification and review PDF. The four code directories below are proposed. OCR, images, non-English text and model training remain outside scope. [Project rules](AGENTS.md) · [Project spec](docs/PROJECT_SPEC.md) · [Zeroth Review, objectives on pp. 2–3 and milestones on p. 7](docs/24BCS0176_Zeroth_Review_final2.pdf)
+
+## 2. Follow a file, then follow a question
+
+```text
+Session owner + quota reservation → private original file → located segments → token-sized chunks in SQLite
+                                                 ├─ CPU embeddings → Chroma vectors
+                                                 └─ chunk words → BM25 search
+
+Session owner + question → queued job → owner-scoped search → selected chunk IDs → passages from SQLite
+                 → draft with IDs → validate citations → NLI checks → answer + labels
+
+Citation click → session owner + chunk ID → SQLite chunk + parent segment → highlighted source
+```
+
+### From the public website to a private session
+
+1. Browser → public HTTPS hostname → Cloudflare Tunnel → FastAPI at `127.0.0.1:8000`. FastAPI serves `frontend/dist` and mounts the API at `/api`. Endpoint paths below are relative to that prefix. Serve the React entry page for recognised frontend navigation only. Unknown API paths keep their API error. Static routes can read only build assets. Disable shared caching for API responses, including job results and citations (`Cache-Control: private, no-store`). [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/) · [FastAPI static files](https://fastapi.tiangolo.com/tutorial/static-files/)
+2. POST `/auth/signup` creates a user with a unique normalised username and a library-generated, salted Argon2id hash. POST `/auth/login` verifies the hash, gives generic failure messages, and issues a fresh opaque session token. Store its digest server-side. Put the random token only in a `__Host-session` cookie with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/` and no Domain attribute. Proposed expiry is 30 minutes idle and 12 hours absolute, enforced on the server. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) · [OWASP session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+3. GET `/auth/me` restores the signed-in view and supplies the session-bound CSRF token. Require the configured public Origin on browser writes, including login/signup, and the CSRF header on authenticated writes. POST `/auth/logout` revokes the session, expires the cookie, stops polling and clears private React state. The backend derives the owner on every request. Missing or expired session → 401. Foreign and missing resource → identical 404. [OWASP CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+4. Only the model worker can request generation from loopback Ollama at `127.0.0.1:11434`. Use one tunnel hostname with one FastAPI origin and a default deny/404 for other ingress. Keep Ollama, Chroma, the Vite dev server and data paths out of the tunnel, firewall inbound allowances, router forwarding and generic FastAPI proxy routes. Trust proxy scheme/client-IP information only from the configured local connector. [Ollama network binding](https://docs.ollama.com/faq#how-can-i-expose-ollama-on-my-network)
+
+### Upload
+
+1. **Choose the collection.** React lists or creates the signed-in user’s collections through GET or POST `/collections`. Show the server-storage notice from the spec, a delete control and current usage/limits from GET `/usage` before file selection. Upload each file with a separate POST `/collections/{id}/documents`.
+2. **Receive each file.** Authenticate, validate CSRF, check collection ownership, then apply the upload rate and quota limits below. Stage the bounded byte stream outside the web root. Validate the actual format, compute its hash, and finalise it under a generated owner/document path. Store actual bytes and `uploaded` in SQLite with the indexing job. Duplicate detection is confined to the same owner and collection. Return the existing document on an exact repeat and release the extra reservation.
+3. **Extract located segments.** The queue worker rechecks the job owner and document, then sets `extracting`. Read a text PDF page by page, a DOCX in reading order with heading and paragraph numbers (including text in table cells), and a TXT file as consecutive numbered lines. Preserve the extracted text used for display. Use one predictable newline between source units and record document-wide character offsets. Textless scans, unreadable files and unsupported encodings get `failed` with a reason.
+4. **Make addressable passages.** Set `indexing`. Split within each PDF page, DOCX paragraph or TXT line block using the embedding model's fast tokenizer and character offsets. Start with 180 content tokens and up to 30 tokens of overlap on long segments. Count special tokens and enforce the model's 256-token input limit. Slice the original extracted string, including punctuation. Save each chunk with its parent segment, source coordinates and stable ID. [Embedding model limits](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+5. **Build both search paths.** Embed chunks in small CPU batches and upsert vectors into local Chroma with the SQLite chunk ID and owner/collection/document metadata. Build BM25 from eligible SQLite chunks for this owner. Key cached indexes by user, collection, selected documents and corpus revision. Invalidate affected entries when files become ready or are deleted.
+6. **Publish readiness.** Confirm the expected IDs and counts in SQLite and Chroma. Commit `ready` and invalidate the BM25 cache under the same application lock. The UI polls GET `/documents/{id}/status` and lists files through GET `/collections/{id}/documents`. Only this user’s ready documents enter search. After interruption, rebuild incomplete indexes from saved originals and stable IDs before marking ready. A failed file leaves other files usable.
+
+### Question and citation click
+
+1. **Submit and poll.** POST `/ask` or `/search` validates the session, limits, collection and every selected document before queuing anything. Omitted IDs mean this owner’s ready documents in this collection at submission. Freeze that scope. An empty selection yields no evidence. Mixed or foreign IDs fail as a whole. Return 202 and a private job URL. React polls GET `/jobs/{id}` with backoff, stops on a terminal state, and shows a ranked result or fetches GET `/answers/{id}`. All responses are finite JSON. There is no SSE stream.
+2. **Find candidates inside the scope.** Dense search embeds the question on CPU and queries Chroma for similar vectors. BM25 ranks the eligible texts by query terms. Each method also runs alone as a baseline. Restrict both indexes to the job owner, collection and allowed ready documents before top-k. Validate all returned IDs against that same SQLite scope, including cache hits and reranked results. A search result belongs to its submitting user.
+3. **Combine and select.** Hybrid search adds reciprocal rank contributions, initially `1 / (60 + rank)` per list, starting at rank 1. A missing chunk contributes zero. Hybrid with reranking sends the best fused candidates to a CPU cross-encoder that reads the question and each passage together. Start with 20 candidates per list, rerank at most 12 and pass at most 4 passages. Fetch exact text and source headers from SQLite. Fit them and the output allowance into the generation context. Record the IDs actually sent.
+4. **Draft from evidence.** Ollama is the default. Treat document contents as quoted data. Ask for one factual assertion per sentence, each ending in chunk IDs such as `[c12]`. Give both versions with their citations when evidence differs. When evidence is missing, answer “The documents do not contain the answer.” If there are no eligible passages, the backend can return that response directly.
+5. **Validate the citations.** Split the draft into claims. Each factual claim needs a citation from the exact set sent for this question. Reject unknown IDs, IDs from other files outside the scope, and missing citations. Allow one bounded redraft from the same passages, then abstain on unresolved claims. A valid ID proves the passage exists. The next step checks what it says.
+6. **Check the claims.** For each cited passage, compare its relevant sentences and nearby qualifying text (premise) with the atomic claim (hypothesis) using CPU NLI. Store the exact evidence sentence and three scores per cited ID. Use development labels to set decision thresholds. Clear entailment supports a claim, clear opposing evidence contradicts it, and weak or missing evidence yields insufficient. If strong evidence points both ways, split the statement into separately cited, qualified claims and recheck. If it stays ambiguous, mark it insufficient and show the competing evidence.
+7. **Save and show.** In one SQLite transaction revalidate the owner, job state and frozen scope, then save the owned answer, claims and validated evidence and mark the job succeeded. Discard results if deletion invalidated the job. React shows the answer and agreed UI label beside each claim. Clicking `[c12]` calls GET `/chunks/{id}`. The backend selects the chunk by session owner and ID and joins its same-owner segment and document, returning filename, location, surrounding text and the highlight bounds. The reader can check the original wording without depending on the model to supply a page number.
+
+### Capacity and job lifecycle
+
+These are proposed, configurable starting limits for the 4 GB laptop. Measure wait times and disk use before adjusting them. The UI reads the active values from the backend.
+
+| Resource | Initial limit and behaviour |
+|---|---|
+| Upload storage | 10 MiB per file, 100 MiB of originals and 25 files per account across all collections. In a short SQLite transaction reserve one file slot and a byte allowance before spooling. Count pending reservations and failed documents with retained originals. Enforce the actual body size while reading, finalise actual usage, and release unused reservations on duplicates, errors, disconnects and recovery. Return 413 for oversize files and 409 for exhausted account quota. |
+| Processing budget | Cap expanded DOCX contents and extracted characters/chunks per file. Stop oversized parses with a clear failure. Check global disk headroom before admission so uploads from many accounts cannot fill the laptop. |
+| Request rates | Start with 5 signups/hour per trusted client IP, 10 login attempts/10 minutes per IP and per normalised username, 10 uploads/minute per user, 6 combined search/ask submissions/minute per user and 60 status polls/minute per user. Enforce before expensive work. Return 429 with `Retry-After`. Requests for deletion have an independent budget so a full job queue cannot prevent cleanup. |
+| Shared model queue | FIFO SQLite jobs, one active model job across the entire server, 4 pending per user and 32 pending globally. Apply admission atomically, including upload indexing. Full user queue → 429, full server queue → 503 with retry guidance. Refused uploads release staging and reservations. One FastAPI process starts one exclusive worker. Indexing, searches, answers and comparisons all enter this queue. CPU embeddings, reranking, NLI and all provider calls run serially inside the active job. |
+| Completion and recovery | Queued → running → succeeded, failed or cancelled. Claim the oldest job atomically and release the slot on every terminal path. Store the owner and request scope with the job. A browser disconnect only stops polling. After restart, resume queued work, rebuild interrupted indexing idempotently and fail interrupted generation with a retry option. An old worker must stop before a replacement claims work. Recheck scope before dispatch and before committing a result. |
+
+### Summaries and comparisons in phase 7
+
+Use the same `/ask` pipeline with an optional task choice (question by default). For a summary, traverse the selected document's sections in bounded batches, produce cited candidate claims, then condense and recheck the final claims. For a comparison, gather evidence from **each** selected document for the requested topic. One high-ranking version must not crowd out the other. Keep the contributing IDs through every batch. Expose incomplete coverage if a section or document could not be processed.
+
+Build one comparison row per rule and version. Show its value, effective period, covered group and passage link. Use “not stated” when a field lacks evidence. Compare statements about the same rule only after checking time and group. Different periods can indicate a revision, different groups can explain different rules, and missing applicability calls for “scope unclear”. For overlapping scope and opposing values, show **Sources disagree** with both evidence links. Persist rows and paired flags alongside the answer so reopening it reproduces what the reader saw.
+
+## 3. Planned folder structure
+
+Each line names one planned file and its responsibility. Use Python's standard library for SQLite, hashing, file paths, timing and JSON.
+
+```text
+backend/
+  main.py                Same-origin build and API routing, worker lifecycle and minimal GET /health.
+  auth.py                Signup/login/logout, password hashing, session lookup and CSRF.
+  limits.py              Atomic upload reservations, usage reporting and request throttling.
+  jobs.py                Bounded queue, exclusive worker, owner-only polling and recovery.
+  config.py              Paths, provider from .env, model IDs, device settings and limits.
+  schemas.py             Request/response fields, retrieval modes and internal claim labels.
+  routes.py              Collection, document, status, chunk, search and ask endpoints.
+  db.py                  SQLite transactions, scoped reads, writes and deletion.
+  schema.sql             Tables, indexes, foreign keys and allowed status/label values.
+  ingest.py              File staging, duplicate detection, status changes and recovery.
+  extract.py             PDF, DOCX and TXT readers with canonical text and locations.
+  chunk.py               Token windows and exact character spans inside a segment.
+  retrieval.py           CPU embeddings, Chroma, BM25, fusion and optional CPU reranking.
+  providers.py           Ollama, Gemini and NVIDIA HTTP adapters, timeouts and errors.
+  answer.py              Evidence budgeting, prompting, claim splitting and citation checks.
+  verify.py              CPU NLI scores, evidence selection and claim label assignment.
+  compare.py             Section summaries, source-linked rows and cross-document flags.
+frontend/
+  package.json           Exact JavaScript dependencies and Vite build/dev commands.
+  vite.config.js         React and Tailwind plugins and local API proxy.
+  index.html             Browser entry document.
+  src/main.jsx           Mount the React app.
+  src/App.jsx            Active collection, selected files and question/summary/compare view.
+  src/api.js             Same-origin CSRF requests, owner job/status polling, backoff and session expiry.
+  src/Documents.jsx      Storage notice, usage/limits, file and collection deletion, scope selection.
+  src/Auth.jsx           Signup, login, current session and logout controls.
+  src/Question.jsx       Question input, retrieval mode, task selection and submit state.
+  src/Answer.jsx         Render claim text, label mapping, abstentions and citation buttons.
+  src/Passage.jsx        Show the source name, location, surrounding text and highlight.
+  src/Comparison.jsx     Side-by-side rule rows, applicability and paired evidence links.
+  src/styles.css         Tailwind entry and accessible claim, flag and highlight styles.
+eval/
+  protocol.md            Annotation guide, split policy, settings and metric definitions.
+  data/manifest.jsonl    Human-provided corpus IDs, file hashes, domains and version families.
+  data/cases.jsonl       Human-labelled questions, source spans, claims and conflict pairs.
+  run.py                 Replay frozen cases and record ranks, citations, labels and timings.
+  metrics.py             Compute retrieval, citation, verification and conflict measures.
+  report.md              Measured results, error examples and hardware/settings for each run.
+tests/
+  conftest.py            Temporary stores, small source fixtures and deterministic model doubles.
+  test_auth.py           Password storage, session rotation/expiry/revocation, cookie and CSRF checks.
+  test_ownership.py      Two accounts exercise every data endpoint and all four retrieval modes.
+  test_limits.py         Quota boundaries, parallel reservations, rate buckets and release after failure.
+  test_jobs.py           Cross-account contention, maximum one active call, deletion races and restart.
+  test_serving.py        Built UI, private API caching, API 404s and public-route boundaries.
+  test_ingest.py         Formats, offset round trips, token limits, duplicates and recovery.
+  test_retrieval.py      Scope before top-k, individual rankings, fusion and reranker ordering.
+  test_answer.py         Abstention, invalid citations, conflicting evidence and provider failure.
+  test_verify.py         Premise direction, evidence attribution and all three claim labels.
+  test_compare.py        Date/group applicability, revisions, unknown scope and paired citations.
+  test_api.py            API contracts and upload-to-citation flow, including deletion.
+  test_eval.py           Metric denominators, empty cases and leakage between data splits.
+```
+
+During implementation, keep originals, the SQLite database and the persistent Chroma index under a private local `data/` directory outside the static mount, with owner/document subdirectories for originals. Keep tunnel credentials outside the repository. Ignore runtime data, caches, model weights and `.env` in Git. Supply an `.env.example` with names and defaults only. A Python lock and `frontend/package-lock.json` belong with the eventual build.
+
+## 4. Database and passage identity
+
+SQLite owns the following tables. IDs are primary keys, timestamps are UTC, counts and offsets are integers, and inapplicable location fields are nullable. Chroma contains derived vectors keyed by chunk ID. BM25 is rebuilt from SQLite.
+
+| Table | Fields | Relationships and constraints |
+|---|---|---|
+| `users` | `id, username_norm, password_hash, created_at` | Unique normalised username. Only the encoded salted password hash is stored. |
+| `sessions` | `token_digest, user_id, csrf_binding, created_at, last_seen_at, expires_at` | Token digest is the key. FK to user. Delete the session on logout. |
+| `jobs` | `id, user_id, kind, collection_id, document_ids, request_json, state, created_at, started_at, finished_at, error, result_json, answer_id` | A search job stores the owner’s ranked IDs and scores. Ask jobs link to same-owner answers. Index jobs identify the uploaded document. Index queue order and owner/status. |
+| `upload_reservations` | `id, user_id, collection_id, reserved_bytes, created_at` | Each live row reserves one document slot and bytes. Reclaim abandoned staging on restart. |
+| `rate_counters` | `operation, subject_key, window_start, count` | Composite key. Expire old windows. Use account keys after authentication and short-lived keyed IP/username identifiers before authentication. |
+| `pending_cleanup` | `id, user_id, document_id, private_path, stored_bytes, created_at` | Store removal work under the owner after the document row is deleted. Keep its bytes charged until file and index cleanup succeeds. |
+| `collections` | `id, user_id, name, created_at` | FK to user. One account owns many collections. |
+| `documents` | `id, user_id, collection_id, filename, type, file_hash, stored_bytes, status, error, created_at` | FK to collection. Unique `(user_id, collection_id, file_hash)`. Status is uploaded, extracting, indexing, ready or failed. Store an actionable reason on failure. |
+| `segments` | `id, user_id, document_id, text, page, heading, paragraph_no, line_start, line_end, char_start, char_end` | FK to document. A segment is a PDF page, DOCX paragraph or contiguous TXT line block. Index by document and start offset. |
+| `chunks` | `id, user_id, document_id, collection_id, segment_id, text, chunk_index, token_count, page, heading, paragraph_no, line_start, line_end, char_start, char_end` | FKs identify the same document, collection and parent segment. Enforce ownership with composite keys. Unique `(document_id, chunk_index)`. Copy or narrow segment locations to the actual slice. |
+| `answers` | `id, user_id, question, text, provider, retrieval_mode, created_at`, plus `collection_id, document_ids, task, comparison_json` | FK to collection. Save the effective document scope and task. Optional JSON holds ordered comparison rows, claim IDs and paired flags. |
+| `claims` | `id, user_id, answer_id, text, cited_chunk_ids, label, scores, evidence_sentence` | FK to answer. Keep validated chunk IDs in an ordered JSON array, with per-ID NLI scores and quotations in JSON. Keep the decisive sentence separately for display. |
+
+**Owner consistency.** Each user-owned resource has a non-null user FK. Define unique parent keys `(user_id, id)` and composite child foreign keys so another account’s collection, document, segment, job or answer cannot be attached. Check array/JSON references against the same owner and collection in the transaction. Include the owner in list, lookup, update and delete predicates. Only the worker may scan the global queue, and it processes each payload under its stored owner.
+
+**Location convention.** Pages, paragraphs and lines start at 1. Character offsets count Unicode code points from the start of the canonical extracted document, starting at 0 and excluding the end offset. Normalise line endings once before assigning offsets. For TXT, narrow the line range at both chunk boundaries. For DOCX, retain the current heading when one exists. A chunk never crosses its parent segment, so its highlight starts at `chunk.char_start − segment.char_start`. Use code-point-aware slicing in the UI or return the three pre-sliced strings from the backend. Show extracted-text highlights for PDFs without promising original-page bounding boxes.
+
+**Deletion and restart.** DELETE `/documents/{id}` or `/collections/{id}` first verifies the session owner. In one transaction remove the selected document rows (and collection row for a collection delete), their segments and chunks. Invalidate jobs, saved searches and answers whose frozen scope included a deleted file, removing their payloads and claims. Limit each removal to the verified owner and affected IDs. Record pending file/vector cleanup durably before committing. Stop an active job at its next safe boundary and discard any late result. Remove originals, staging, vectors and matching BM25 caches, then release storage usage. Retry unfinished cleanup on restart. Polling a deleted result cannot reveal its content. The delete control explains which saved results will disappear.
+
+## 5. Exact versions for this laptop
+
+Target **64-bit Windows, CPython 3.11.15, Node.js 24.13.1 and npm 11.8.0**. These runtimes were found on the laptop. The selected Python interpreter reports SQLite **3.53.2** through the standard-library `sqlite3` module. The original RAG pins resolved together for that interpreter. The multi-user revision adds the password library below. Recreate the full lock, review public-facing dependency advisories and run compatibility tests before exposing the site. Use an isolated environment for the project.
+
+| Purpose | Exact direct pins |
+|---|---|
+| API, settings and HTTP clients | `fastapi==0.121.3`, `uvicorn==0.38.0`, `pydantic==2.12.4`, `python-multipart==0.0.20`, `python-dotenv==1.2.1`, `httpx==0.28.1` |
+| Password hashing | `argon2-cffi==25.1.0` for Argon2id via its high-level password hasher. Session tokens use Python’s `secrets` module. [Library release](https://pypi.org/project/argon2-cffi/25.1.0/) |
+| File readers | `pypdf==6.3.0`, `python-docx==1.2.0`; TXT uses the standard library |
+| Index and ranking | `chromadb==1.3.5`, `rank-bm25==0.2.2`, `numpy==1.26.4` |
+| Local models on CPU | `torch==2.8.0+cpu`, `sentence-transformers==5.1.2`, `transformers==4.57.3`, `tokenizers==0.22.1` |
+| Tests and evaluation | `pytest==8.4.2`; the evaluation runner also uses the standard library |
+| Frontend | `react@19.2.3`, `react-dom@19.2.3`, `vite@7.3.1`, `@vitejs/plugin-react@5.1.2`, `tailwindcss@4.1.18`, `@tailwindcss/vite@4.1.18` |
+
+Use the official CPU-only CPython 3.11 Windows wheel for Torch. Chroma publishes a Windows x86-64 stable-ABI wheel compatible with 3.11. Pass computed embeddings to Chroma for both indexing and searching. Ollama **0.13.5** is the proposed standalone Windows runtime and uses its own GPU support. The three providers share the pinned HTTP client. [PyTorch CPU wheel index](https://download.pytorch.org/whl/cpu/torch/) · [Chroma release files](https://pypi.org/project/chromadb/1.3.5/#files) · [Sentence Transformers release](https://pypi.org/project/sentence-transformers/5.1.2/) · [Ollama release](https://github.com/ollama/ollama/releases/tag/v0.13.5) · [Vite runtime requirements](https://vite.dev/guide/)
+
+| Job | Starting model | Device |
+|---|---|---|
+| Generation | [qwen2.5:1.5b-instruct-q4_K_M](https://ollama.com/library/qwen2.5:1.5b-instruct-q4_K_M) | Ollama on GPU, initial 2,048-token context |
+| Dense search | [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | CPU |
+| Reranking | [ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) | CPU |
+| Claim checks | [nli-MiniLM2-L6-H768](https://huggingface.co/cross-encoder/nli-MiniLM2-L6-H768) | CPU, check the model's contradiction/entailment/neutral score order |
+
+An npm dry run also resolved all six frontend pins together on Windows. At setup, record the resolved model revisions, Ollama digest, dependency locks and runtime versions. Test imports, a Chroma write/read after restart, one inference per model and a frontend production build on this machine. Those runtime checks remain open.
+
+## 6. Laptop risks and handling
+
+| Risk on Ryzen 5 5600H / RTX 3050 Laptop (4,096 MiB) | Handling and check |
+|---|---|
+| Display and generation share VRAM. Context and simultaneous requests can exhaust it. | Reserve GPU inference for one quantised Ollama model and one request. Start with the context cap above. Check GPU residency with `ollama ps` and peak memory with `nvidia-smi`. Shorten the prompt/output budget if needed and report local failure explicitly. |
+| CPU models, the vector index and BM25 compete for RAM. | Stream uploads, index one file at a time, batch embeddings, limit rerank candidates and lazily load models. Measure available RAM, working set and per-stage times on the actual corpus before increasing limits. |
+| Slow verification makes the UI appear stalled. | Show upload status and a pending-answer indicator. Bound provider timeouts and the number of claims per generation batch. Record cold-start and warm timings separately. |
+| Small generators can overlook a qualification or invent a citation. | Preserve version/date/group text, limit context, validate IDs, show NLI evidence and abstain on missing facts. Include revisions and unanswered questions in the human-labelled evaluation. |
+| Windows file locks, abrupt restarts and low disk space can leave partial data. | Stage files on the same volume, close reader handles before rename/delete, keep SQLite writes short, check disk before indexing and reconcile at restart. Test interruption before and after vector writes. |
+| A local model or network connection can be unavailable at demo time. | Cache weights for local inference. A tunnel outage makes the remote website unavailable. Keep admitted jobs on disk and let users resume polling when the connection returns. Read provider selection from `.env` (`ollama` default, `gemini` or `nvidia` explicitly selected). Show the selected provider and disclose external passage processing before submission. A failed request stays with that provider. Only allow free access, and keep keys solely in ignored `.env`. |
+| PDF reading order, DOCX headings or TXT encoding may give misleading locations. | Verify extracted snippets against representative originals, retain original files and fail clearly on unreadable or textless input. Test repeated text and non-ASCII punctuation in English files. |
+| One account could consume disk, inference time or password-hashing memory. | Use the admission limits above, bound simultaneous password hash checks, and confirm a second account can poll and delete while the worker is busy. |
+| Shared caches, obsolete jobs or a mistaken public route could disclose private passages. | Scope each store by owner, disable caching of private responses at FastAPI and the edge, and verify the tunnel exposes only the built site and intended API. |
+
+## 7. Evaluation protocol
+
+Use educational materials, research papers and policy or technical documents, including version families. The student supplies the corpus, hand-labelled conflict examples and human judgements. Record evidence by file hash and source spans so re-chunking does not erase the gold reference. Mark the relevant passages, answerability, claim support and conflict pairs with date/group rationale. Keep a development split for thresholds and a held-out split for reporting. Keep versions of the same document family together. Record missing labels as missing and report denominators.
+
+| Question for the report | Measurement |
+|---|---|
+| Which search mode finds the evidence? | Compare dense, BM25, hybrid RRF and hybrid plus reranking on identical queries and chunking. At a fixed k, report mean gold-passage recall@k and first-relevant reciprocal rank. Credit a gold passage once when a retrieved chunk covers its annotated supporting span. |
+| Do filtering and reranking help? | Pair runs with/without the task's document filter **within the same collection**, and with/without reranking at fixed candidate depth. Keep generation settings constant. Record retrieval and end-to-end time on this laptop. |
+| Do citations and answers hold up? | Separately report valid location links, human-judged citation accuracy (supporting claim–citation pairs / inspected pairs), citation coverage (cited factual claims / factual claims), and faithfulness (fully supported claims / assessed claims). Compare NLI predictions to human claim labels with a three-class confusion matrix. Score abstentions separately on answerable and unanswerable cases. |
+| Are document disagreements detected? | Use the student's held-out hand-labelled pairs. Score the paired “Sources disagree” flag with precision, recall and F1. Include revisions, distinct groups and unclear scope among the reviewed cases where available. Show a missed flag and a false flag if observed. Do not substitute claim NLI labels for gold conflict labels. |
+| What did each improvement cost? | Record model revisions, CPU/GPU placement, corpus size and settings, per-stage timings, cold startup and warm median/p95 latency with run counts. Explain retrieval and verification errors using actual source passages. Report undefined metrics as such if a denominator is zero. |
+
+### Two-account and deployment acceptance tests
+
+- Create users A and B with independent cookie jars. Upload distinct text and an identical file under each. Confirm separate quota and deduplication, that each owner can complete the normal flow, and that a logged-out client receives 401.
+- As B, use known A resource IDs in collection/document lists and uploads, file status, deletion, chunk lookup, search, ask, job polling and answer lookup. Expect the same response as for missing IDs and no mutation. Include mixed owner document selections. B’s own results, snippets, labels, error messages and counts must reveal none of A’s content.
+- Exercise all four retrieval modes with a warmed cache. Inspect candidate IDs, reranker inputs, provider context, returned claims and clickable citations for owner consistency. Delete A’s file while A’s job is queued and while running. Check that no late result reappears and B’s identical file still works.
+- Test cookie attributes, CSRF rejection, expired sessions and logout replay with application test clients. Race parallel uploads against the final quota slot. Verify 413/409/429 handling, retry guidance, reservation cleanup, independent per-user budgets and server-queue backpressure.
+- Submit overlapping jobs from both accounts, including upload embeddings and comparisons. A model double must record a maximum of one active invocation. Check FIFO order, terminal failures, recovery and owner-only polling without SSE.
+- In the built deployment verify the public hostname serves React and authorised API results, private responses bypass shared caches, unknown API URLs stay 404 and no public route serves uploads, model APIs or the Vite server. Inspect listener bindings and tunnel configuration on the laptop. Check that deleting files removes their stored and derived data and restores quota.
+
+## 8. Phase checklist and acceptance evidence
+
+The first four milestones follow the review's 30-day commitment. Later phases have acceptance evidence rather than invented dates. Run the relevant tests after each implementation change.
+
+- [ ] **1 · Days 1–7 — Research and baselines.** Update the literature matrix and write the rationale for comparing dense and hybrid retrieval. Identify versioned documents that exercise the research question.
+- [ ] **2 · Days 8–14 — Architecture.** Review the upload/question diagram, location schema and evaluation protocol. Review session ownership, queue admission, quota and deletion flows. Trace one format from upload to citation aloud and record the guide discussion.
+- [ ] **3 · Days 15–21 — Local setup.** Lock the dependencies in a clean environment. Build the React app, serve it from loopback FastAPI, implement sessions and demonstrate signup, login, logout and two-account isolation. Run real sample inputs through generation, embedding, reranking and NLI. Record devices, model revisions, available RAM and timings.
+- [ ] **4 · Days 22–30 — Ingestion demo.** Create a collection, upload all three formats, demonstrate status transitions and show matching text at a PDF page, DOCX paragraph and TXT line range. Show the storage notice and quota. Demonstrate two-owner uploads, a failed file, deletion and recovery, with ingestion routed through the serial worker.
+- [ ] **5 · Retrieval and grounded Q&A.** Implement the four retrieval modes and collection/document filters. Demonstrate bounded job submission and JSON polling with two accounts. Show a multi-file answer with clickable citations, an abstention and rejection of an invalid citation.
+- [ ] **6 · Claim verification.** Persist atomic claims, per-source scores and evidence sentences. Demonstrate all three label mappings, including the difference between missing evidence and contradiction. Check deletion and restart.
+- [ ] **7 · Required summaries, comparisons and conflict flags.** Produce a cited summary and a comparison table with date, group and source links. Demonstrate a revision and a same-scope disagreement using development examples. Freeze the method before evaluation.
+- [ ] **8 · Evaluation and final demonstration.** Run the frozen comparisons on the held-out annotations, including the student's conflict examples. Run the two-account and public-route checks before sharing the tunnel hostname. Deliver the laptop-hosted website, source-linked tables, annotated test set and report with measured errors and times. Walk through one upload, one question and one disagreement from the UI back to the source.

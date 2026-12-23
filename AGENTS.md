@@ -1,0 +1,17 @@
+# Project rules
+- Project: Multi-Document RAG with Claim Verification and Source Traceability.
+- Read PROJECT_PLAN.md and docs/ before changing code.
+- Machine: Windows, Ryzen 5 5600H, RTX 3050 4 GB.
+- Ollama uses the GPU. Embeddings, reranker and NLI run on CPU.
+- Stack: FastAPI, React, Vite, Tailwind, SQLite, ChromaDB, BM25, pytest.
+- LLM provider is set in .env: ollama (default), gemini or nvidia.
+- API keys live only in .env, which is in .gitignore.
+- No paid services. Never switch to a cloud provider silently.
+- Multi-user website: every record belongs to a user, checked in the backend.
+- Hash passwords. Keep Ollama private. No Server-Sent Events.
+- Chunk by tokens, within the embedding model's limit.
+- Keep document ID, page or line, and character offsets on every chunk.
+- The LLM cites chunk IDs only; the backend validates them.
+- Never invent data, evaluation labels or results.
+- Run tests after each change. Do not rewrite unrelated code.
+- After each task, explain what you built in simple language.
