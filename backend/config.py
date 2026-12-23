@@ -12,17 +12,23 @@ class Settings(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
     llm_provider: Literal["ollama", "gemini", "nvidia"] = "ollama"
-    ollama_model: str = "qwen2.5:1.5b-instruct-q4_K_M"
+    ollama_model: str = Field(default="qwen2.5:3b", min_length=1)
+    ollama_context_window: int = Field(default=8192, gt=0)
+    ollama_max_output_tokens: int = Field(default=1024, gt=0)
+    ollama_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     gemini_model: str = ""
     gemini_api_key: SecretStr = SecretStr("")
     nvidia_model: str = ""
     nvidia_api_key: SecretStr = SecretStr("")
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
-    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L6-v2"
+    embedding_model: Literal["BAAI/bge-small-en-v1.5"] = "BAAI/bge-small-en-v1.5"
+    reranker_model: Literal[
+        "cross-encoder/ms-marco-MiniLM-L6-v2", "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    ] = "cross-encoder/ms-marco-MiniLM-L6-v2"
     nli_model: str = "cross-encoder/nli-MiniLM2-L6-H768"
-    chunk_size: int = Field(default=180, ge=1, le=254)
-    chunk_overlap: int = Field(default=30, ge=0)
-    top_k: int = Field(default=4, gt=0)
+    chunk_size: int = Field(default=350, ge=4, le=512)
+    chunk_overlap: int = Field(default=50, ge=0)
+    embedding_batch_size: int = Field(default=8, ge=1, le=32)
+    top_k: int = Field(default=5, ge=1, le=20)
     data_folder: Path = Path("data")
     public_origin: str = "http://localhost:8000"
     session_idle_seconds: int = Field(default=1800, gt=0)
@@ -57,8 +63,10 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Settings":
-        if self.chunk_overlap >= self.chunk_size:
-            raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+        if self.ollama_max_output_tokens >= self.ollama_context_window:
+            raise ValueError("OLLAMA_MAX_OUTPUT_TOKENS must be smaller than OLLAMA_CONTEXT_WINDOW")
+        if self.chunk_overlap >= self.chunk_size - 2:
+            raise ValueError("CHUNK_OVERLAP must leave room for special tokens and new content")
         if self.session_idle_seconds > self.session_absolute_seconds:
             raise ValueError("SESSION_IDLE_SECONDS must not exceed SESSION_ABSOLUTE_SECONDS")
         return self

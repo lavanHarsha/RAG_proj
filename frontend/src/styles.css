@@ -107,6 +107,7 @@ progress { display: block; width: 100%; height: .55rem; accent-color: var(--acce
 .state-ready { background: var(--tint); color: #285443; }
 .state-failed { background: #f8e5e1; color: #842e25; }
 .remove { color: #83372e; padding: .3rem .5rem; min-height: 2rem; }
+.document-actions { display: grid; gap: .15rem; }
 .empty { padding: 1rem 1.15rem; }
 .feedback li + li { margin-top: .4rem; }
 .auth { max-width: 28rem; margin: clamp(2rem, 10vh, 8rem) auto; padding: 1.8rem; }
@@ -120,5 +121,5 @@ progress { display: block; width: 100%; height: .55rem; accent-color: var(--acce
   .auth { margin-left: 1rem; margin-right: 1rem; }
   .document-item { grid-template-columns: minmax(0, 1fr) auto; }
   .document-progress { grid-row: 2; }
-  .remove { grid-row: 1; grid-column: 2; }
+  .document-actions { grid-row: 1; grid-column: 2; }
 }

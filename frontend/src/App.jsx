@@ -42,17 +42,27 @@ function AccountForm({ onLogin }) {
   );
 }
 
-function DocumentRow({ document, onDelete }) {
-  const { status, type, processed_units: processed, total_units: total } = document;
-  const [deleting, setDeleting] = useState(false);
+function DocumentRow({ document, onDelete, onRetry }) {
+  const { status, type, processed_units: processed, total_units: total,
+    indexed_chunks: indexed, total_chunks: chunkCount } = document;
+  const [pending, setPending] = useState(false);
 
   async function remove() {
     if (!window.confirm(`Delete ${document.filename}?`)) return;
-    setDeleting(true);
+    setPending(true);
     try {
       await onDelete(document.id);
     } finally {
-      setDeleting(false);
+      setPending(false);
+    }
+  }
+
+  async function retry() {
+    setPending(true);
+    try {
+      await onRetry(document.id);
+    } finally {
+      setPending(false);
     }
   }
 
@@ -73,9 +83,20 @@ function DocumentRow({ document, onDelete }) {
         {status === "extracting" && (total
           ? <progress value={processed} max={total} aria-label={`Extracting ${document.filename}`} />
           : <progress aria-label={`Extracting ${document.filename}`} />)}
+        {status === "indexing" && (chunkCount
+          ? <>
+            <p className="muted">{indexed} / {chunkCount} chunks</p>
+            <progress value={indexed} max={chunkCount} aria-label={`Indexing ${document.filename}`} />
+          </>
+          : <><p className="muted">Preparing chunks</p><progress aria-label={`Preparing ${document.filename}`} /></>)}
+        {status === "ready" && <p className="muted">{indexed} indexed chunks</p>}
       </div>
-      <button type="button" className="quiet remove" disabled={deleting}
-        aria-label={`Delete ${document.filename}`} onClick={remove}>Delete</button>
+      <div className="document-actions">
+        {document.can_retry && <button type="button" className="quiet" disabled={pending}
+          aria-label={`Retry indexing ${document.filename}`} onClick={retry}>Retry</button>}
+        <button type="button" className="quiet remove" disabled={pending}
+          aria-label={`Delete ${document.filename}`} onClick={remove}>Delete</button>
+      </div>
     </li>
   );
 }
@@ -182,6 +203,15 @@ function Workspace({ session, onLogout }) {
     }
   }
 
+  async function retryDocument(id) {
+    try {
+      const updated = await api(`/documents/${id}/retry`, { method: "POST", csrf });
+      setDocuments((list) => list.map((document) => document.id === id ? updated : document));
+    } catch (failure) {
+      report(failure);
+    }
+  }
+
   async function logout() {
     try {
       await api("/auth/logout", { method: "POST", csrf });
@@ -242,7 +272,8 @@ function Workspace({ session, onLogout }) {
               <h2>Documents <span>{documents.some((document) => inProgress.has(document.status))
                 ? `${documents.filter((document) => inProgress.has(document.status)).length} in progress` : ""}</span></h2>
               {documents.length
-                ? <ul>{documents.map((document) => <DocumentRow key={document.id} document={document} onDelete={deleteDocument} />)}</ul>
+                ? <ul>{documents.map((document) => <DocumentRow key={document.id} document={document}
+                    onDelete={deleteDocument} onRetry={retryDocument} />)}</ul>
                 : <p className="muted empty">This collection has no documents yet.</p>}
             </section>
           </> : <p className="panel empty">Create a collection to start uploading documents.</p>}

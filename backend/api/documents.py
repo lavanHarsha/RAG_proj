@@ -23,6 +23,9 @@ class DocumentResponse(BaseModel):
     error: str | None
     processed_units: int
     total_units: int | None
+    indexed_chunks: int
+    total_chunks: int | None
+    can_retry: bool
     created_at: str
 
 
@@ -88,6 +91,13 @@ def list_documents(collection_id: str, request: Request, session: CurrentSession
 @router.get("/documents/{document_id}/status")
 def document_status(document_id: str, request: Request, session: CurrentSession) -> DocumentResponse:
     row = request.app.state.documents.status(session.id, document_id)
+    return DocumentResponse(**dict(row))
+
+
+@router.post("/documents/{document_id}/retry", status_code=202)
+def retry_document(document_id: str, request: Request, session: CurrentSession) -> DocumentResponse:
+    row = request.app.state.documents.retry_index(session.id, document_id)
+    request.app.state.extraction.wake.set()
     return DocumentResponse(**dict(row))
 
 

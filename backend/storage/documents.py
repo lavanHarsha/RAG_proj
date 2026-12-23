@@ -1,6 +1,7 @@
 import json
 import logging
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -10,7 +11,8 @@ from .db import Database
 logger = logging.getLogger("uvicorn.error")
 METADATA = (
     "id, collection_id, filename, type, stored_bytes, status, error, "
-    "processed_units, total_units, created_at"
+    "processed_units, total_units, indexed_chunks, total_chunks, created_at, "
+    "(status = 'failed' AND index_version IS NOT NULL) AS can_retry"
 )
 
 
@@ -106,6 +108,44 @@ class DocumentStore:
             raise DocumentError(404, "not_found", "Document not found.")
         return row
 
+    @staticmethod
+    def queue_index(connection: sqlite3.Connection, user_id: str, collection_id: str, document_id: str) -> None:
+        row = connection.execute(
+            """SELECT id FROM jobs WHERE user_id = ? AND collection_id = ? AND kind = 'index'
+               AND json_extract(document_ids, '$[0]') = ? ORDER BY rowid DESC LIMIT 1""",
+            (user_id, collection_id, document_id),
+        ).fetchone()
+        if row:
+            connection.execute(
+                """UPDATE jobs SET state = 'queued', started_at = NULL, finished_at = NULL, error = NULL
+                   WHERE user_id = ? AND id = ?""",
+                (user_id, row["id"]),
+            )
+        else:
+            connection.execute(
+                """INSERT INTO jobs (id, user_id, collection_id, kind, document_ids, request_json)
+                   VALUES (?, ?, ?, 'index', ?, '{}')""",
+                (str(uuid4()), user_id, collection_id, json.dumps([document_id])),
+            )
+
+    def retry_index(self, user_id: str, document_id: str) -> sqlite3.Row:
+        with self.db.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT collection_id, status FROM documents WHERE user_id = ? AND id = ?",
+                (user_id, document_id),
+            ).fetchone()
+            if row is None:
+                raise DocumentError(404, "not_found", "Document not found.")
+            if row["status"] != "failed" or not self.full_text_path(user_id, document_id).is_file():
+                raise DocumentError(409, "retry_unavailable", "Only failed indexing jobs can be retried.")
+            self.queue_index(connection, user_id, row["collection_id"], document_id)
+            return connection.execute(
+                f"""UPDATE documents SET status = 'indexing', error = NULL
+                    WHERE user_id = ? AND id = ? RETURNING {METADATA}""",
+                (user_id, document_id),
+            ).fetchone()
+
     def mark_for_cleanup(self, connection: sqlite3.Connection, user_id: str, documents) -> None:
         connection.executemany(
             """INSERT INTO pending_cleanup (id, user_id, document_id, private_path, stored_bytes)
@@ -159,29 +199,36 @@ class DocumentStore:
             return False
         return True
 
-    def cleanup(self) -> None:
+    def cleanup(self, delete_vectors: Callable[[str, str], None]) -> None:
         with self.db.connect() as connection:
             rows = connection.execute("SELECT id, user_id, document_id FROM pending_cleanup").fetchall()
         for row in rows:
-            if self.remove_files(self.directory(row["user_id"], row["document_id"])):
-                with self.db.connect() as connection:
-                    connection.execute(
-                        "DELETE FROM pending_cleanup WHERE id = ? AND user_id = ?",
-                        (row["id"], row["user_id"]),
-                    )
+            owner, document = row["user_id"], row["document_id"]
+            if not self.remove_files(self.directory(owner, document)):
+                continue
+            try:
+                delete_vectors(owner, document)
+            except Exception:
+                logger.warning("Document vector cleanup will be retried")
+                continue
+            with self.db.connect() as connection:
+                connection.execute(
+                    "DELETE FROM pending_cleanup WHERE id = ? AND user_id = ?",
+                    (row["id"], owner),
+                )
 
     def recover(self) -> None:
         self.staging.mkdir(parents=True, exist_ok=True)
         for file in self.staging.glob("*.part"):
             file.unlink(missing_ok=True)
-        self.cleanup()
         with self.db.connect() as connection:
             connection.execute(
                 """UPDATE documents SET status = 'uploaded', processed_units = 0, total_units = NULL
                    WHERE status = 'extracting'"""
             )
             connection.execute(
-                "UPDATE jobs SET state = 'queued', started_at = NULL WHERE kind = 'index' AND state = 'running'"
+                """UPDATE jobs SET state = 'queued', started_at = NULL
+                   WHERE kind IN ('index', 'search') AND state = 'running'"""
             )
             active = {
                 (row["user_id"], row["id"])

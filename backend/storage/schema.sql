@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS documents (
     status TEXT NOT NULL CHECK (status IN ('uploaded', 'extracting', 'indexing', 'ready', 'failed')),
     processed_units INTEGER NOT NULL DEFAULT 0,
     total_units INTEGER,
+    indexed_chunks INTEGER NOT NULL DEFAULT 0 CHECK (indexed_chunks >= 0),
+    total_chunks INTEGER CHECK (total_chunks >= indexed_chunks),
+    index_version TEXT,
     error TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     UNIQUE (user_id, collection_id, file_hash),
@@ -75,10 +78,14 @@ CREATE TABLE IF NOT EXISTS chunks (
     segment_id TEXT NOT NULL,
     text TEXT NOT NULL,
     chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
-    token_count INTEGER NOT NULL CHECK (token_count > 0),
+    token_count INTEGER NOT NULL CHECK (token_count BETWEEN 1 AND 512),
     page INTEGER CHECK (page >= 1),
+    page_start INTEGER CHECK (page_start >= 1),
+    page_end INTEGER CHECK (page_end >= page_start),
     heading TEXT,
     paragraph_no INTEGER CHECK (paragraph_no >= 1),
+    paragraph_end INTEGER CHECK (paragraph_end >= paragraph_no),
+    segment_end_id TEXT,
     line_start INTEGER CHECK (line_start >= 1),
     line_end INTEGER CHECK (line_end >= line_start),
     char_start INTEGER NOT NULL CHECK (char_start >= 0),
@@ -88,11 +95,21 @@ CREATE TABLE IF NOT EXISTS chunks (
     FOREIGN KEY (user_id, collection_id, document_id)
         REFERENCES documents(user_id, collection_id, id) ON DELETE CASCADE,
     FOREIGN KEY (user_id, document_id, segment_id)
+        REFERENCES segments(user_id, document_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id, document_id, segment_end_id)
         REFERENCES segments(user_id, document_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS chunks_scope ON chunks(user_id, collection_id, document_id);
 CREATE INDEX IF NOT EXISTS chunks_segment ON chunks(user_id, document_id, segment_id);
+
+CREATE TABLE IF NOT EXISTS bm25_chunks (
+    chunk_id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL,
+    word_count INTEGER NOT NULL CHECK (word_count >= 0),
+    term_counts TEXT NOT NULL CHECK (json_type(term_counts) = 'object'),
+    FOREIGN KEY (user_id, chunk_id) REFERENCES chunks(user_id, id) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS answers (
     id TEXT PRIMARY KEY NOT NULL,

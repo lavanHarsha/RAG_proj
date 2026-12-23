@@ -8,9 +8,10 @@ from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from filelock import FileLock
 from starlette.exceptions import HTTPException
 
-from .api import auth, collections, documents
+from .api import auth, collections, documents, search
 from .api.errors import ErrorResponse, error_response, http_error, validation_error
 from .config import PROJECT_ROOT, Settings, load_settings
 from .ingestion.worker import ExtractionWorker
@@ -35,16 +36,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        database.initialize()
-        app.state.rate_key = secrets.token_bytes(32)
-        app.state.dummy_password_hash = auth.password_hasher.hash(secrets.token_urlsafe(32))
-        worker = ExtractionWorker(store)
-        worker.start()
-        app.state.extraction = worker
-        try:
-            yield
-        finally:
-            await asyncio.to_thread(worker.stop)
+        database.path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(database.path.parent / "worker.lock", timeout=0):
+            database.initialize()
+            app.state.rate_key = secrets.token_bytes(32)
+            app.state.dummy_password_hash = auth.password_hasher.hash(secrets.token_urlsafe(32))
+            worker = ExtractionWorker(store)
+            worker.start()
+            app.state.extraction = worker
+            try:
+                yield
+            finally:
+                await asyncio.to_thread(worker.stop)
 
     app = FastAPI(title="Multi-Document RAG", lifespan=lifespan)
     app.state.settings = settings
@@ -81,6 +84,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api.include_router(auth.router)
     api.include_router(collections.router)
     api.include_router(documents.router)
+    api.include_router(search.router)
     api.add_api_route("/health", health, methods=["GET"])
     app.include_router(api)
     app.add_api_route("/health", health, methods=["GET"], include_in_schema=False)

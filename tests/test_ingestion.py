@@ -16,6 +16,8 @@ from backend.ingestion.extract import ExtractionBatch, SourceSegment
 from backend.main import create_app
 from test_backend import ORIGIN, create_collection, signup_and_login
 
+pytestmark = pytest.mark.usefixtures("fake_embedder")
+
 
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:

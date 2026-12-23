@@ -25,8 +25,23 @@ class Database:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")
             connection.execute("BEGIN IMMEDIATE")
-            columns = {row["name"] for row in connection.execute("PRAGMA table_info(documents)")}
-            if "processed_units" not in columns:
-                connection.execute("ALTER TABLE documents ADD COLUMN processed_units INTEGER NOT NULL DEFAULT 0")
-            if "total_units" not in columns:
-                connection.execute("ALTER TABLE documents ADD COLUMN total_units INTEGER")
+            add_columns(connection, "documents", {
+                "processed_units": "INTEGER NOT NULL DEFAULT 0",
+                "total_units": "INTEGER",
+                "indexed_chunks": "INTEGER NOT NULL DEFAULT 0 CHECK (indexed_chunks >= 0)",
+                "total_chunks": "INTEGER CHECK (total_chunks >= indexed_chunks)",
+                "index_version": "TEXT",
+            })
+            add_columns(connection, "chunks", {
+                "page_start": "INTEGER CHECK (page_start >= 1)",
+                "page_end": "INTEGER CHECK (page_end >= page_start)",
+                "paragraph_end": "INTEGER CHECK (paragraph_end >= paragraph_no)",
+                "segment_end_id": "TEXT",
+            })
+
+
+def add_columns(connection: sqlite3.Connection, table: str, definitions: dict[str, str]) -> None:
+    columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+    for name, definition in definitions.items():
+        if name not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
