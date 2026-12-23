@@ -14,6 +14,14 @@ class GenerationResult:
     model: str
 
 
+@dataclass(frozen=True, slots=True)
+class ModelStatus:
+    model: str
+    ollama_running: bool
+    model_downloaded: bool
+    detail: str | None = None
+
+
 class GenerationError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -35,6 +43,26 @@ class OllamaGenerator:
         self.settings = settings
         self.transport = transport
 
+    def status(self) -> ModelStatus:
+        model = self.settings.ollama_model.strip()
+        try:
+            with self._client(httpx.Timeout(2.0)) as client:
+                self._installed_model(client, model)
+        except httpx.RequestError:
+            return ModelStatus(model, False, False, "Start Ollama to generate answers.")
+        except GenerationError as exc:
+            reachable = exc.code in {"model_not_downloaded", "local_model_required"}
+            return ModelStatus(model, reachable, False, str(exc))
+        if self.settings.llm_provider != "ollama":
+            return ModelStatus(model, True, True, "Set LLM_PROVIDER=ollama in .env to generate answers.")
+        return ModelStatus(model, True, True)
+
+    def _client(self, timeout: httpx.Timeout) -> httpx.Client:
+        return httpx.Client(
+            base_url=OLLAMA_URL, timeout=timeout, trust_env=False, follow_redirects=False,
+            transport=self.transport,
+        )
+
     def generate(self, system_prompt: str, user_prompt: str) -> GenerationResult:
         settings = self.settings
         if settings.llm_provider != "ollama":
@@ -45,10 +73,7 @@ class OllamaGenerator:
 
         timeout = httpx.Timeout(settings.ollama_timeout_seconds, connect=min(5, settings.ollama_timeout_seconds))
         try:
-            with httpx.Client(
-                base_url=OLLAMA_URL, timeout=timeout, trust_env=False, follow_redirects=False,
-                transport=self.transport,
-            ) as client:
+            with self._client(timeout) as client:
                 selected = self._installed_model(client, model)
                 response = client.post("/api/chat", json={
                     "model": selected,

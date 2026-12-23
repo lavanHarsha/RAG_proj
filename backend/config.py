@@ -24,11 +24,14 @@ class Settings(BaseModel):
     reranker_model: Literal[
         "cross-encoder/ms-marco-MiniLM-L6-v2", "cross-encoder/ms-marco-MiniLM-L-6-v2"
     ] = "cross-encoder/ms-marco-MiniLM-L6-v2"
-    nli_model: str = "cross-encoder/nli-MiniLM2-L6-H768"
+    nli_model: Literal["cross-encoder/nli-deberta-v3-small"] = "cross-encoder/nli-deberta-v3-small"
+    nli_entailment_threshold: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
+    nli_contradiction_threshold: float = Field(default=0.8, ge=0, le=1, allow_inf_nan=False)
     chunk_size: int = Field(default=350, ge=4, le=512)
     chunk_overlap: int = Field(default=50, ge=0)
     embedding_batch_size: int = Field(default=8, ge=1, le=32)
     top_k: int = Field(default=5, ge=1, le=20)
+    ask_min_relevance: float = Field(default=0.0, allow_inf_nan=False)
     data_folder: Path = Path("data")
     public_origin: str = "http://localhost:8000"
     session_idle_seconds: int = Field(default=1800, gt=0)

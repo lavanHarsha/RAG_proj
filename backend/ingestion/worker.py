@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
+from ..generation.jobs import AskJobs
 from ..indexing.embeddings import ModelUnavailable
 from ..indexing.service import DocumentIndex, JobCancelled, check_job
 from ..retrieval.jobs import SearchJobs
@@ -21,6 +22,7 @@ class ExtractionWorker:
         self.store = store
         self.indices = DocumentIndex(store)
         self.search = SearchJobs(self.indices)
+        self.ask = AskJobs(self.search.retriever)
         self.wake = Event()
         self.stopping = Event()
         self.thread = Thread(target=self.run, name="document-extraction", daemon=True)
@@ -46,7 +48,7 @@ class ExtractionWorker:
                        AND documents.user_id = jobs.user_id
                        AND documents.collection_id = jobs.collection_id
                    WHERE jobs.state = 'queued'
-                       AND (jobs.kind = 'search'
+                       AND (jobs.kind IN ('search', 'ask')
                             OR (jobs.kind = 'index' AND documents.status IN ('uploaded', 'indexing')))
                    ORDER BY jobs.created_at, jobs.rowid LIMIT 1"""
             ).fetchone()
@@ -78,6 +80,8 @@ class ExtractionWorker:
                 if job is not None:
                     if job["kind"] == "search":
                         self.search.process(job)
+                    elif job["kind"] == "ask":
+                        self.ask.process(job)
                     else:
                         self.process(job)
                     continue

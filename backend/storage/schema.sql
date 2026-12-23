@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS answers (
     retrieval_mode TEXT NOT NULL,
     task TEXT NOT NULL DEFAULT 'question' CHECK (task IN ('question', 'summary', 'comparison')),
     comparison_json TEXT CHECK (json_valid(comparison_json)),
+    response_json TEXT CHECK (json_type(response_json) = 'object'),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     UNIQUE (user_id, id),
     UNIQUE (user_id, collection_id, id),

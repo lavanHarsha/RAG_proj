@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
-import { api, sendFiles } from "./api.js";
-
-const inProgress = new Set(["uploaded", "extracting", "indexing"]);
-const unitNames = { pdf: "pages", docx: "paragraphs", txt: "lines" };
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "./api.js";
+import { LibraryPanel } from "./LibraryPanel.jsx";
+import { PassagePanel } from "./PassagePanel.jsx";
+import { DocumentTools } from "./DocumentTools.jsx";
 
 function AccountForm({ onLogin }) {
   const [signup, setSignup] = useState(false);
@@ -26,78 +26,62 @@ function AccountForm({ onLogin }) {
 
   return (
     <main className="auth panel">
+      <p className="wordmark">Document Workspace</p>
       <h1>{signup ? "Create an account" : "Sign in"}</h1>
-      <form onSubmit={submit}>
-        <label>Username<input name="username" required minLength={3} maxLength={64} autoComplete="username" /></label>
-        <label>Password<input name="password" type="password" required minLength={signup ? 15 : 1}
-          autoComplete={signup ? "new-password" : "current-password"} maxLength={128} /></label>
-        {signup && <p className="muted">Use at least 15 characters for your password.</p>}
-        {error && <p className="error" role="alert">{error}</p>}
-        <button disabled={pending}>{signup ? "Create account" : "Sign in"}</button>
+      <form className="grid gap-3" onSubmit={submit}>
+        <label htmlFor="username">Username</label>
+        <input id="username" name="username" required minLength={3} maxLength={64} autoComplete="username" />
+        <label htmlFor="password">Password</label>
+        <input id="password" name="password" type="password" required minLength={signup ? 15 : 1}
+          autoComplete={signup ? "new-password" : "current-password"} maxLength={128} />
+        {signup && <p className="muted">Use at least 15 characters.</p>}
+        {error && <p className="error notice" role="alert">{error}</p>}
+        <button className="primary" disabled={pending}>{signup ? "Create account" : "Sign in"}</button>
       </form>
-      <button className="quiet" onClick={() => { setSignup(!signup); setError(""); }}>
+      <button type="button" className="text-button" disabled={pending}
+        onClick={() => { setSignup(!signup); setError(""); }}>
         {signup ? "Already have an account? Sign in" : "Create an account"}
       </button>
     </main>
   );
 }
 
-function DocumentRow({ document, onDelete, onRetry }) {
-  const { status, type, processed_units: processed, total_units: total,
-    indexed_chunks: indexed, total_chunks: chunkCount } = document;
-  const [pending, setPending] = useState(false);
+function ModelStatus({ onUnauthorized }) {
+  const [status, setStatus] = useState(null);
+  const [unavailable, setUnavailable] = useState(false);
 
-  async function remove() {
-    if (!window.confirm(`Delete ${document.filename}?`)) return;
-    setPending(true);
-    try {
-      await onDelete(document.id);
-    } finally {
-      setPending(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    async function poll() {
+      try {
+        const next = await api("/model/status", { signal: controller.signal });
+        if (!controller.signal.aborted) {
+          setStatus(next);
+          setUnavailable(false);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          if (error.status === 401) onUnauthorized();
+          else setUnavailable(true);
+        }
+      }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 15000);
     }
-  }
+    poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [onUnauthorized]);
 
-  async function retry() {
-    setPending(true);
-    try {
-      await onRetry(document.id);
-    } finally {
-      setPending(false);
-    }
-  }
-
+  if (unavailable) return <p className="model-status muted" role="status">Model status unavailable</p>;
+  if (!status) return <p className="model-status muted" role="status">Checking local model…</p>;
   return (
-    <li className="document-item">
-      <div className="document-name">
-        <strong>{document.filename}</strong>
-        <span className="muted">{type.toUpperCase()} · {new Intl.NumberFormat(undefined, {
-          maximumFractionDigits: 1,
-        }).format(document.stored_bytes / 1_000_000)} MB</span>
-      </div>
-      <div className="document-progress">
-        <span className={`state state-${status}`}>{status === "uploaded" ? "Queued" : status}</span>
-        {document.error && <p className="error">{document.error}</p>}
-        {(status === "extracting" || status === "ready") && (
-          <p className="muted">{processed}{total && status === "extracting" ? ` / ${total}` : ""} {unitNames[type]}</p>
-        )}
-        {status === "extracting" && (total
-          ? <progress value={processed} max={total} aria-label={`Extracting ${document.filename}`} />
-          : <progress aria-label={`Extracting ${document.filename}`} />)}
-        {status === "indexing" && (chunkCount
-          ? <>
-            <p className="muted">{indexed} / {chunkCount} chunks</p>
-            <progress value={indexed} max={chunkCount} aria-label={`Indexing ${document.filename}`} />
-          </>
-          : <><p className="muted">Preparing chunks</p><progress aria-label={`Preparing ${document.filename}`} /></>)}
-        {status === "ready" && <p className="muted">{indexed} indexed chunks</p>}
-      </div>
-      <div className="document-actions">
-        {document.can_retry && <button type="button" className="quiet" disabled={pending}
-          aria-label={`Retry indexing ${document.filename}`} onClick={retry}>Retry</button>}
-        <button type="button" className="quiet remove" disabled={pending}
-          aria-label={`Delete ${document.filename}`} onClick={remove}>Delete</button>
-      </div>
-    </li>
+    <div className="model-status" role="status" title={status.detail || undefined}>
+      <span className="status-pill"><span className={`dot ${status.ollama_running ? "dot-ready" : "dot-warning"}`} />
+        {status.ollama_running ? "Ollama running" : "Ollama unavailable"}</span>
+      <span className="status-pill"><span className={`dot ${status.model_downloaded ? "dot-ready" : "dot-warning"}`} />
+        {status.model} {status.model_downloaded ? "downloaded" : "unavailable"}</span>
+      {status.detail && <span className="muted model-detail">{status.detail}</span>}
+    </div>
   );
 }
 
@@ -105,99 +89,121 @@ function Workspace({ session, onLogout }) {
   const [collections, setCollections] = useState([]);
   const [activeId, setActiveId] = useState("");
   const [limits, setLimits] = useState(null);
-  const [documents, setDocuments] = useState([]);
-  const [files, setFiles] = useState([]);
-  const [upload, setUpload] = useState(null);
-  const [feedback, setFeedback] = useState([]);
+  const [documents, setDocuments] = useState(null);
+  const [documentsError, setDocumentsError] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [initialVersion, reload] = useState(0);
+  const [documentVersion, refreshDocuments] = useState(0);
+  const [answerVersion, resetAnswer] = useState(0);
   const [error, setError] = useState("");
+  const [passage, setPassage] = useState(null);
+  const passageRequest = useRef(null);
   const csrf = session.csrf_token;
-  const active = collections.find((collection) => collection.id === activeId);
+  const collection = collections.find(({ id }) => id === activeId);
 
-  function report(failure) {
+  const report = useCallback((failure) => {
     if (failure.status === 401) onLogout();
     else setError(failure.message);
-  }
+  }, [onLogout]);
 
   useEffect(() => {
-    let current = true;
-    Promise.all([api("/collections"), api("/usage")]).then(([list, usage]) => {
-      if (!current) return;
-      setCollections(list);
-      setActiveId(list[0]?.id || "");
-      setLimits(usage);
-    }).catch((failure) => { if (current) report(failure); });
-    return () => { current = false; };
-  }, []);
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setInitialLoading(true);
+    setLoadFailed(false);
+    setError("");
+    Promise.all([api("/collections", { signal }), api("/usage", { signal })]).then(([list, usage]) => {
+      if (!signal.aborted) {
+        setCollections(list);
+        setActiveId(list[0]?.id || "");
+        setLimits(usage);
+      }
+    }).catch((failure) => {
+      if (!signal.aborted) {
+        setLoadFailed(true);
+        report(failure);
+      }
+    }).finally(() => { if (!signal.aborted) setInitialLoading(false); });
+    return () => controller.abort();
+  }, [initialVersion, report]);
 
   useEffect(() => {
     if (!activeId) return;
-    let current = true;
+    const controller = new AbortController();
+    let timer;
     async function poll() {
       try {
-        const list = await api(`/collections/${activeId}/documents`);
-        if (current) setDocuments(list);
+        const list = await api(`/collections/${activeId}/documents`, { signal: controller.signal });
+        if (!controller.signal.aborted) {
+          setDocuments(list);
+          setDocumentsError("");
+        }
       } catch (failure) {
-        if (current) report(failure);
+        if (!controller.signal.aborted) {
+          if (failure.status === 401) onLogout();
+          else setDocumentsError(failure.message);
+        }
       }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 1400);
     }
     poll();
-    const timer = setInterval(poll, 1600);
-    return () => { current = false; clearInterval(timer); };
-  }, [activeId]);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [activeId, documentVersion, onLogout]);
+
+  useEffect(() => () => passageRequest.current?.abort(), []);
+
+  function clearPassage() {
+    passageRequest.current?.abort();
+    setPassage(null);
+  }
 
   function select(id) {
+    if (id === activeId) return;
     setActiveId(id);
-    setDocuments([]);
-    setFiles([]);
-    setFeedback([]);
+    setDocuments(null);
+    setDocumentsError("");
     setError("");
+    clearPassage();
   }
 
-  async function create(event) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const name = new FormData(form).get("name");
+  async function create(name) {
     try {
-      const collection = await api("/collections", { method: "POST", data: { name }, csrf });
-      setCollections((list) => [...list, collection]);
-      select(collection.id);
-      form.reset();
+      const item = await api("/collections", { method: "POST", data: { name }, csrf });
+      setCollections((list) => [...list, item]);
+      select(item.id);
+      return true;
+    } catch (failure) {
+      report(failure);
+      return false;
+    }
+  }
+
+  function refresh() {
+    refreshDocuments((version) => version + 1);
+    api("/usage").then(setLimits).catch(report);
+  }
+
+  async function removeCollection(id) {
+    try {
+      await api(`/collections/${id}`, { method: "DELETE", csrf });
+      const remaining = collections.filter((item) => item.id !== id);
+      setCollections(remaining);
+      select(remaining[0]?.id || "");
+      refresh();
     } catch (failure) {
       report(failure);
     }
   }
 
-  async function submitUpload(event) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    setError("");
-    setFeedback([]);
-    if (!files.length || !limits) return;
-    if (files.length > limits.max_files_per_upload) {
-      setError(`Choose at most ${limits.max_files_per_upload} files per upload.`);
-      return;
-    }
-    setUpload(0);
-    try {
-      const result = await sendFiles(activeId, files, csrf, setUpload);
-      setFeedback(result.files.filter((file) => file.error || file.duplicate));
-      if (result.error) setError(result.error.message);
-      setDocuments(await api(`/collections/${activeId}/documents`));
-      setLimits(await api("/usage"));
-      setFiles([]);
-      form.reset();
-    } catch (failure) {
-      report(failure);
-    } finally {
-      setUpload(null);
-    }
-  }
-
-  async function deleteDocument(id) {
+  async function removeDocument(id) {
     try {
       await api(`/documents/${id}`, { method: "DELETE", csrf });
-      setDocuments((list) => list.filter((document) => document.id !== id));
-      setLimits(await api("/usage"));
+      setDocuments((list) => list?.filter((document) => document.id !== id) || []);
+      clearPassage();
+      resetAnswer((version) => version + 1);
+      refresh();
     } catch (failure) {
       report(failure);
     }
@@ -205,14 +211,29 @@ function Workspace({ session, onLogout }) {
 
   async function retryDocument(id) {
     try {
-      const updated = await api(`/documents/${id}/retry`, { method: "POST", csrf });
-      setDocuments((list) => list.map((document) => document.id === id ? updated : document));
+      await api(`/documents/${id}/retry`, { method: "POST", csrf });
+      refreshDocuments((version) => version + 1);
     } catch (failure) {
       report(failure);
     }
   }
 
-  async function logout() {
+  async function openCitation(citation) {
+    passageRequest.current?.abort();
+    const controller = new AbortController();
+    passageRequest.current = controller;
+    setPassage({ ...citation, loading: true });
+    try {
+      const result = await api(`/chunks/${citation.source.chunk_id}`, { signal: controller.signal });
+      if (!controller.signal.aborted) setPassage({ ...citation, passage: result });
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      if (failure.status === 401) onLogout();
+      else setPassage({ ...citation, error: failure.message });
+    }
+  }
+
+  async function signOut() {
     try {
       await api("/auth/logout", { method: "POST", csrf });
       onLogout();
@@ -224,60 +245,31 @@ function Workspace({ session, onLogout }) {
   return (
     <>
       <header className="masthead">
-        <span className="wordmark">Document Workspace</span>
-        <div><span>{session.username}</span><button className="quiet" onClick={logout}>Sign out</button></div>
+        <div className="header-content">
+          <span className="wordmark">Document Workspace</span>
+          <ModelStatus onUnauthorized={onLogout} />
+          <div className="account flex items-center gap-3">
+            <span className="wrap">{session.username}</span>
+            <button type="button" className="secondary" onClick={signOut}>Sign out</button>
+          </div>
+        </div>
       </header>
       <main className="workspace">
-        <aside className="panel sidebar">
-          <h2>Collections</h2>
-          <nav aria-label="Collections">
-            {collections.map((collection) => <button className="collection" key={collection.id}
-              disabled={upload !== null} aria-current={collection.id === activeId ? "true" : undefined}
-              onClick={() => select(collection.id)}>{collection.name}</button>)}
-          </nav>
-          <form onSubmit={create}>
-            <label>New collection<input name="name" required maxLength={120} /></label>
-            <button disabled={upload !== null}>Create collection</button>
-          </form>
-        </aside>
-        <section className="main-column" aria-label="Document management">
-          <h1>{active?.name || "Documents"}</h1>
-          {limits && <dl className="limits">
-            <div><dt>File size</dt><dd>{limits.max_file_mb} MB</dd></div>
-            <div><dt>Files per upload</dt><dd>{limits.max_files_per_upload}</dd></div>
-            <div><dt>Collection documents</dt><dd>{documents.length} / {limits.max_docs_per_collection}</dd></div>
-            <div><dt>Account documents</dt><dd>{limits.documents_used} / {limits.max_docs_per_user}</dd></div>
-          </dl>}
-          {error && <p className="error notice" role="alert">{error}</p>}
-          {active ? <>
-            <form key={activeId} className="panel upload" onSubmit={submitUpload}>
-              <label htmlFor="files">Upload documents</label>
-              <p className="muted" id="upload-help">Choose PDF, DOCX, or TXT files. Originals are stored privately on this server.</p>
-              <div className="upload-controls">
-                <input id="files" type="file" multiple accept=".pdf,.docx,.txt" aria-describedby="upload-help"
-                  disabled={upload !== null} onChange={(event) => setFiles(Array.from(event.target.files))} />
-                <button disabled={!files.length || upload !== null || !limits}>Upload{files.length ? ` ${files.length}` : ""}</button>
-              </div>
-              {upload !== null && <div className="upload-meter" aria-live="polite">
-                <span>{upload === 100 ? "Finishing upload" : `Sending files · ${upload}%`}</span>
-                <progress value={upload} max="100" aria-label="Upload progress" />
-              </div>}
-            </form>
-            {feedback.length > 0 && <ul className="panel feedback" aria-live="polite">
-              {feedback.map((item, index) => <li key={index} className={item.error ? "error" : "muted"}>
-                <strong>{item.filename}</strong> {item.error ? item.error.message : "Already in this collection."}
-              </li>)}
-            </ul>}
-            <section className="panel documents">
-              <h2>Documents <span>{documents.some((document) => inProgress.has(document.status))
-                ? `${documents.filter((document) => inProgress.has(document.status)).length} in progress` : ""}</span></h2>
-              {documents.length
-                ? <ul>{documents.map((document) => <DocumentRow key={document.id} document={document}
-                    onDelete={deleteDocument} onRetry={retryDocument} />)}</ul>
-                : <p className="muted empty">This collection has no documents yet.</p>}
-            </section>
-          </> : <p className="panel empty">Create a collection to start uploading documents.</p>}
-        </section>
+        <p className="privacy-notice">Documents are stored and processed on this device.</p>
+        {error && <div className="notice error flex flex-wrap items-center gap-3" role="alert">
+          <span>{error}</span>
+          {loadFailed && <button type="button" className="text-button" onClick={() => reload((version) => version + 1)}>Retry</button>}
+        </div>}
+        <div className="workspace-grid">
+          <LibraryPanel collections={collections} collection={collection} documents={documents}
+            limits={limits} csrf={csrf} initialLoading={initialLoading || loadFailed} uploading={uploading}
+            onBusy={setUploading} onSelect={select} onCreate={create} onDeleteCollection={removeCollection}
+            onDeleteDocument={removeDocument} onRetryDocument={retryDocument} onRefresh={refresh}
+            onUnauthorized={onLogout} documentsError={documentsError} />
+          <DocumentTools key={`${activeId}:${answerVersion}`} collection={collection} documents={documents || []}
+            csrf={csrf} onCitation={openCitation} onClearPassage={clearPassage} onUnauthorized={onLogout} />
+          <PassagePanel selection={passage} onClose={clearPassage} />
+        </div>
       </main>
     </>
   );
@@ -285,8 +277,27 @@ function Workspace({ session, onLogout }) {
 
 export function App() {
   const [session, setSession] = useState(undefined);
-  useEffect(() => { api("/auth/me").then(setSession).catch(() => setSession(null)); }, []);
-  if (session === undefined) return <main className="auth panel">Loading…</main>;
+  const [startupError, setStartupError] = useState("");
+  const [version, reload] = useState(0);
+  const logout = useCallback(() => setSession(null), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setStartupError("");
+    api("/auth/me", { signal: controller.signal }).then(setSession).catch((error) => {
+      if (controller.signal.aborted) return;
+      if (error.status === 401) setSession(null);
+      else setStartupError(error.message);
+    });
+    return () => controller.abort();
+  }, [version]);
+
+  if (startupError) return <main className="auth panel">
+    <h1>Workspace unavailable</h1>
+    <p className="error" role="alert">{startupError}</p>
+    <button type="button" className="primary" onClick={() => reload((value) => value + 1)}>Retry</button>
+  </main>;
+  if (session === undefined) return <main className="auth panel" role="status">Loading workspace…</main>;
   if (!session) return <AccountForm onLogin={setSession} />;
-  return <Workspace session={session} onLogout={() => setSession(null)} />;
+  return <Workspace session={session} onLogout={logout} />;
 }

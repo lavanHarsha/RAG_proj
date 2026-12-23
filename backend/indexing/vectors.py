@@ -7,8 +7,9 @@ import numpy as np
 
 
 class VectorIndex:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, hnsw_threads: int = 2):
         self.directory = directory
+        self.hnsw_threads = hnsw_threads
 
     @cached_property
     def client(self):
@@ -24,7 +25,7 @@ class VectorIndex:
         return self.client.get_or_create_collection(
             "bge-small-en-v15-passages",
             embedding_function=None,
-            configuration={"hnsw": {"space": "cosine", "num_threads": 2}},
+            configuration={"hnsw": {"space": "cosine", "num_threads": self.hnsw_threads}},
         )
 
     def upsert(self, rows: list[Row], embeddings: np.ndarray) -> None:

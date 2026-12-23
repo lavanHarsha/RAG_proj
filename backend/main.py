@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from filelock import FileLock
 from starlette.exceptions import HTTPException
 
-from .api import auth, collections, documents, search
+from .api import ask, auth, collections, documents, search, workspace
 from .api.errors import ErrorResponse, error_response, http_error, validation_error
 from .config import PROJECT_ROOT, Settings, load_settings
 from .ingestion.worker import ExtractionWorker
@@ -79,12 +79,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         422: {"model": ErrorResponse},
         429: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
+        504: {"model": ErrorResponse},
         507: {"model": ErrorResponse},
     })
     api.include_router(auth.router)
     api.include_router(collections.router)
     api.include_router(documents.router)
     api.include_router(search.router)
+    api.include_router(ask.router)
+    api.include_router(workspace.router)
     api.add_api_route("/health", health, methods=["GET"])
     app.include_router(api)
     app.add_api_route("/health", health, methods=["GET"], include_in_schema=False)

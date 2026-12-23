@@ -9,6 +9,7 @@ Username = Annotated[
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$",
     ),
 ]
+Identifier = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 
 class LoginRequest(BaseModel):
@@ -43,3 +44,19 @@ class CollectionResponse(BaseModel):
     id: str
     name: str
     created_at: str
+
+
+class SourceChunk(BaseModel):
+    chunk_id: str
+    document_id: str
+    text: str
+    filename: str
+    page_start: int | None
+    page_end: int | None
+    line_start: int | None
+    line_end: int | None
+    heading: str | None
+    paragraph_no: int | None
+    paragraph_end: int | None
+    char_start: int
+    char_end: int

@@ -58,12 +58,12 @@ Citation click → session owner + chunk ID → SQLite chunk + source segment ra
 
 ### Question and citation click
 
-1. **Submit with a frozen scope.** POST `/search` validates the session, collection and every selected document before queuing the search. Omitted IDs select this owner’s ready documents in this collection at submission. An empty selection yields no evidence. Mixed or foreign IDs fail as a whole. The search request waits for the shared worker and returns ranked passages with retrieval time. The planned POST `/ask` returns 202 and a private job URL. React polls GET `/jobs/{id}` with backoff and fetches the completed answer from GET `/answers/{id}`.
+1. **Submit with a frozen scope.** POST `/search` and POST `/ask` validate the session, collection and every selected document before queuing work. Omitted IDs select this owner’s ready documents in this collection at submission. An empty selection yields no evidence. Mixed or foreign IDs fail as a whole. Both requests wait for the shared worker. Search returns ranked passages with retrieval time, and ask returns an answer ID and the saved answer.
 2. **Find candidates inside the scope.** Dense search embeds the question on CPU and queries Chroma for similar vectors. BM25 ranks the eligible texts by query terms. Each method also runs alone as a baseline. Restrict both indexes to the job owner, collection and allowed ready documents before top-k. Validate all returned IDs against that same SQLite scope, including cache hits and reranked results. A search result belongs to its submitting user.
 3. **Combine and select.** Hybrid search adds reciprocal rank contributions, `1 / (60 + rank)` per list, starting at rank 1. A missing chunk contributes zero. Dense and BM25 each retrieve up to 20 candidates within scope. Hybrid reranking sends up to 20 fused candidates to the CPU MS MARCO MiniLM-L6-v2 cross-encoder. Search returns top_k passages with exact SQLite text and locations, defaulting to five. For question answering, fit the selected passages and output allowance into the generation context and record the IDs actually sent.
-4. **Draft from evidence.** Use the local Ollama generator. Treat document contents as quoted data. Ask for one factual assertion per sentence, each ending in chunk IDs such as `[c12]`. Give both versions with their citations when evidence differs. When evidence is missing, answer “The documents do not contain the answer.” If there are no eligible passages, the backend can return that response directly.
-5. **Validate the citations.** Split the draft into claims. Each factual claim needs a citation from the exact set sent for this question. Reject unknown IDs, IDs from other files outside the scope, and missing citations. Allow one bounded redraft from the same passages, then abstain on unresolved claims. A valid ID proves the passage exists. The next step checks what it says.
-6. **Check the claims.** For each cited passage, compare its relevant sentences and nearby qualifying text (premise) with the atomic claim (hypothesis) using CPU NLI. Store the exact evidence sentence and three scores per cited ID. Use development labels to set decision thresholds. Clear entailment supports a claim, clear opposing evidence contradicts it, and weak or missing evidence yields insufficient. If strong evidence points both ways, split the statement into separately cited, qualified claims and recheck. If it stays ambiguous, mark it insufficient and show the competing evidence.
+4. **Draft from evidence.** Use the local Ollama generator. Ask defaults to hybrid reranking and checks up to five passages against `ASK_MIN_RELEVANCE`, a cross-encoder logit cutoff. Weak or empty evidence yields “The documents do not contain the answer.” Send passing passages as structured data with their chunk IDs. Ask for one factual assertion per sentence, each ending in its citations, and give both versions with their citations when evidence differs.
+5. **Validate the citations.** Split the draft into sentences and retain citations from the exact set sent for this question. Remove unknown IDs and flag sentences with no valid citation. Save the answer and its cited source details. A valid ID identifies the cited passage. Claim verification checks what it says.
+6. **Check the claims.** Split clearly independent clauses and retain the rest of each sentence as one claim. Rerank one- to three-sentence windows from cited and other retrieved passages. Run CPU DeBERTa NLI with each exact window as premise and the claim as hypothesis. Read label order from the model config. Store scored windows and the displayed evidence. Strong entailment or contradiction passes the configured threshold. Mixed evidence yields insufficient and displays both sides. Mark “Sources disagree” separately when opposing passages from different documents also contradict one another directly and their explicit applicability markers agree. The labels and disagreement flag are model predictions. Tune thresholds on development labels during evaluation.
 7. **Save and show.** In one SQLite transaction revalidate the owner, job state and frozen scope, then save the owned answer, claims and validated evidence and mark the job succeeded. Discard results if deletion invalidated the job. React shows the answer and agreed UI label beside each claim. Clicking `[c12]` calls GET `/chunks/{id}`. The backend selects the chunk by session owner and ID and joins its same-owner segment and document, returning filename, location, surrounding text and the highlight bounds. The reader can check the original wording without depending on the model to supply a page number.
 
 ### Capacity and job lifecycle
@@ -82,7 +82,7 @@ These are proposed, configurable starting limits for the 4 GB laptop. Measure wa
 
 Use the same `/ask` pipeline with an optional task choice (question by default). For a summary, traverse the selected document's sections in bounded batches, produce cited candidate claims, then condense and recheck the final claims. For a comparison, gather evidence from **each** selected document for the requested topic. One high-ranking version must not crowd out the other. Keep the contributing IDs through every batch. Expose incomplete coverage if a section or document could not be processed.
 
-Build one comparison row per rule and version. Show its value, effective period, covered group and passage link. Use “not stated” when a field lacks evidence. Compare statements about the same rule only after checking time and group. Different periods can indicate a revision, different groups can explain different rules, and missing applicability calls for “scope unclear”. For overlapping scope and opposing values, show **Sources disagree** with both evidence links. Persist rows and paired flags alongside the answer so reopening it reproduces what the reader saw.
+The comparison uses one row per requested aspect and one column per document. Each cell is a short, exact passage with a source link or “Not found”. Show explicit period, version and condition markers when present. Different markers suppress a flag, and one-sided markers yield “Scope unclear”. If both passages match on explicit applicability markers, flag a **Possible inconsistency** only when NLI predicts strong contradiction in both directions. Persist the snapshot, paired decision and citations in the normal answer store. New summary and comparison tasks use `POST /ask` and poll `GET /ask/jobs/{job_id}`. Ordinary question requests retain their existing response flow.
 
 ## 3. Planned folder structure
 
@@ -123,11 +123,12 @@ frontend/
   src/styles.css         Tailwind entry and accessible claim, flag and highlight styles.
 eval/
   protocol.md            Annotation guide, split policy, settings and metric definitions.
-  data/manifest.jsonl    Human-provided corpus IDs, file hashes, domains and version families.
-  data/cases.jsonl       Human-labelled questions, source spans, claims and conflict pairs.
-  run.py                 Replay frozen cases and record ranks, citations, labels and timings.
-  metrics.py             Compute retrieval, citation, verification and conflict measures.
-  report.md              Measured results, error examples and hardware/settings for each run.
+  questions.csv          Hand-labelled question answerability and source quotes. See the header-only template.
+  claims.csv             Hand-labelled claim–evidence pairs. See the header-only template.
+  documents/             Source corpus supplied by the student.
+  run.py                 Replay the annotations in isolated local workloads and check repeatability.
+  metrics.py             Compute ranked retrieval and per-class verification measures.
+  results/               Timestamped CSVs, charts, report and run settings. Kept local.
 tests/
   conftest.py            Temporary stores, small source fixtures and deterministic model doubles.
   test_auth.py           Password storage, session rotation/expiry/revocation, cookie and CSRF checks.
@@ -163,7 +164,7 @@ SQLite owns the following tables. IDs are primary keys, timestamps are UTC, coun
 | `segments` | `id, user_id, document_id, text, page, heading, paragraph_no, line_start, line_end, char_start, char_end` | FK to document. A segment is a PDF page, DOCX paragraph or contiguous TXT line block. Index by document and start offset. |
 | `chunks` | `id, user_id, document_id, collection_id, segment_id, segment_end_id, text, chunk_index, token_count, page, page_start, page_end, heading, paragraph_no, paragraph_end, line_start, line_end, char_start, char_end` | The start and end segments belong to the same document and collection. Unique `(document_id, chunk_index)`. Narrow source locations to the actual slice. |
 | `bm25_chunks` | `chunk_id, user_id, word_count, term_counts` | Stores word counts and term frequencies derived from the chunk text. Removed with its owned chunk. |
-| `answers` | `id, user_id, question, text, provider, retrieval_mode, created_at`, plus `collection_id, document_ids, task, comparison_json` | FK to collection. Save the effective document scope and task. Optional JSON holds ordered comparison rows, claim IDs and paired flags. |
+| `answers` | `id, user_id, question, text, provider, retrieval_mode, created_at`, plus `collection_id, document_ids, task, comparison_json, response_json` | FK to collection. Save the effective document scope and task. Answer response JSON stores sentences, source details, model and timings. Comparison JSON holds ordered comparison rows, claim IDs and paired flags. |
 | `claims` | `id, user_id, answer_id, text, cited_chunk_ids, label, scores, evidence_sentence` | FK to answer. Keep validated chunk IDs in an ordered JSON array, with per-ID NLI scores and quotations in JSON. Keep the decisive sentence separately for display. |
 
 **Owner consistency.** Each user-owned resource has a non-null user FK. Define unique parent keys `(user_id, id)` and composite child foreign keys so another account’s collection, document, segment, job or answer cannot be attached. Check array/JSON references against the same owner and collection in the transaction. Include the owner in list, lookup, update and delete predicates. Only the worker may scan the global queue, and it processes each payload under its stored owner.
@@ -183,7 +184,7 @@ Target **64-bit Windows, CPython 3.11.15, Node.js 24.13.1 and npm 11.8.0**. Thes
 | File readers | `pypdf==6.3.0`, `python-docx==1.2.0`; TXT uses the standard library |
 | Index and ranking | `chromadb==1.3.5`, `rank-bm25==0.2.2`, `numpy==1.26.4` |
 | Local models on CPU | `torch==2.8.0+cpu`, `sentence-transformers==5.1.2`, `transformers==4.57.3`, `tokenizers==0.22.1` |
-| Tests and evaluation | `pytest==8.4.2`; the evaluation runner also uses the standard library |
+| Tests and evaluation | `pytest==8.4.2`, Matplotlib for charts and the Python standard library for scoring and reporting |
 | Frontend | `react@19.2.3`, `react-dom@19.2.3`, `vite@7.3.1`, `@vitejs/plugin-react@5.1.2`, `tailwindcss@4.1.18`, `@tailwindcss/vite@4.1.18` |
 
 Use the official CPU-only CPython 3.11 Windows wheel for Torch. Chroma publishes a Windows x86-64 stable-ABI wheel compatible with 3.11. Pass computed embeddings to Chroma for both indexing and searching. Ollama **0.13.5** is the proposed standalone Windows runtime and uses its own GPU support. The three providers share the pinned HTTP client. [PyTorch CPU wheel index](https://download.pytorch.org/whl/cpu/torch/) · [Chroma release files](https://pypi.org/project/chromadb/1.3.5/#files) · [Sentence Transformers release](https://pypi.org/project/sentence-transformers/5.1.2/) · [Ollama release](https://github.com/ollama/ollama/releases/tag/v0.13.5) · [Vite runtime requirements](https://vite.dev/guide/)
@@ -193,7 +194,7 @@ Use the official CPU-only CPython 3.11 Windows wheel for Torch. Chroma publishes
 | Generation | [qwen2.5:3b](https://ollama.com/library/qwen2.5:3b) | Local Ollama on GPU, 8,192-token context and 1,024-token output budget by default |
 | Dense search | [BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) | CPU via the published ONNX export. Prefix queries with the model card’s retrieval instruction. |
 | Reranking | [ms-marco-MiniLM-L6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) | CPU |
-| Claim checks | [nli-MiniLM2-L6-H768](https://huggingface.co/cross-encoder/nli-MiniLM2-L6-H768) | CPU, check the model's contradiction/entailment/neutral score order |
+| Claim checks | [nli-deberta-v3-small](https://huggingface.co/cross-encoder/nli-deberta-v3-small) | CPU via the published ONNX export. Read label order from the pinned model config. |
 
 An npm dry run also resolved all six frontend pins together on Windows. At setup, record the resolved model revisions, Ollama digest, dependency locks and runtime versions. Test imports, a Chroma write/read after restart, one inference per model and a frontend production build on this machine. Those runtime checks remain open.
 

@@ -9,10 +9,10 @@ from starlette.concurrency import run_in_threadpool
 from ..retrieval.search import CANDIDATE_LIMIT, SearchMode
 from .auth import CurrentSession
 from .errors import ApiError
+from .schemas import Identifier, SourceChunk
 
 router = APIRouter(tags=["retrieval"])
 WAIT_SECONDS = 45
-Identifier = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 
 class SearchRequest(BaseModel):
@@ -27,20 +27,7 @@ class SearchRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=CANDIDATE_LIMIT, description="Defaults to TOP_K (5).")
 
 
-class SearchHit(BaseModel):
-    chunk_id: str
-    document_id: str
-    text: str
-    filename: str
-    page_start: int | None
-    page_end: int | None
-    line_start: int | None
-    line_end: int | None
-    heading: str | None
-    paragraph_no: int | None
-    paragraph_end: int | None
-    char_start: int
-    char_end: int
+class SearchHit(SourceChunk):
     score: float
     rank: int
 

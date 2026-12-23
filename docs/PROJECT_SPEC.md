@@ -38,6 +38,9 @@ POST, GET /collections/{id}/documents ; DELETE /documents/{id}
 GET /documents/{id}/status ; GET /chunks/{id}
 POST /search (query, collection_id, document_ids, mode, top_k)
 POST /ask (question, collection_id, document_ids, mode)
+POST /ask (task=summary, collection_id, one document_id in document_ids)
+POST /ask (task=comparison, collection_id, two document_ids, one to five aspects)
+GET /ask/jobs/{job_id} (owner-only polling for summary and comparison results)
 
 ## Answer rules
 - Use only the retrieved passages. No outside knowledge.

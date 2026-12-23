@@ -38,6 +38,11 @@ class Database:
                 "paragraph_end": "INTEGER CHECK (paragraph_end >= paragraph_no)",
                 "segment_end_id": "TEXT",
             })
+            add_columns(connection, "answers", {
+                "response_json": "TEXT CHECK (json_type(response_json) = 'object')",
+                "task": "TEXT NOT NULL DEFAULT 'question' CHECK (task IN ('question', 'summary', 'comparison'))",
+                "comparison_json": "TEXT CHECK (json_valid(comparison_json))",
+            })
 
 
 def add_columns(connection: sqlite3.Connection, table: str, definitions: dict[str, str]) -> None:

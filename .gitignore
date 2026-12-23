@@ -11,3 +11,8 @@ __pycache__/
 *.py[cod]
 /frontend/node_modules/
 /frontend/dist/
+/eval/questions.csv
+/eval/claims.csv
+/eval/conflicts.csv
+/eval/documents/
+/eval/results/

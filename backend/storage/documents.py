@@ -230,6 +230,13 @@ class DocumentStore:
                 """UPDATE jobs SET state = 'queued', started_at = NULL
                    WHERE kind IN ('index', 'search') AND state = 'running'"""
             )
+            interrupted = "Answer generation was interrupted. Retry the question."
+            connection.execute(
+                """UPDATE jobs SET state = 'failed', error = ?, result_json = ?,
+                                   finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                   WHERE kind = 'ask' AND state = 'running'""",
+                (interrupted, json.dumps([503, "ask_interrupted", interrupted])),
+            )
             active = {
                 (row["user_id"], row["id"])
                 for row in connection.execute("SELECT id, user_id FROM documents")
